@@ -1,0 +1,744 @@
+AI-Powered Hiring Intelligence Platform - Methodology Explanation
+================================================================
+
+This document explains the main methods used in the project step by step. It focuses on ingestion, preprocessing, tokenization, chunking, vectorization, retrieval, reranking, scoring, and the external workflow additions around the core resume-ranking system.
+
+
+1. End-to-End Pipeline Summary
+----------------------------
+
+The system follows this flow:
+
+1. Ingest resumes from the Kaggle resume dataset, a local CSV, or optional PDFs.
+2. Parse HTML resumes into clean text and resume sections.
+3. Clean and enrich resumes using PySpark.
+4. Extract structured fields such as skills, email, phone, experience, education, projects, certifications, and role category.
+5. Remove duplicate resumes and mark low-quality resumes using quality flags.
+6. Split each resume into section-aware semantic chunks.
+7. Convert chunks into dense embedding vectors using a SentenceTransformer model.
+8. Store candidates, chunks, embeddings, source metadata, ingestion checkpoints, and dead-letter records.
+9. Store data in SQLite for local mode or Postgres/pgvector for production-style mode.
+10. Search candidates using hybrid retrieval:
+   - semantic vector similarity
+   - BM25 keyword matching
+   - metadata filters
+11. Rerank retrieved candidates using a cross-encoder reranker.
+12. Run agent-based evaluation for skills, experience, technical signals, resume tone, culture fit, and final scoring.
+13. Store recruiter feedback, analytics, interview handoffs, and A2A collaboration messages.
+
+
+2. Whole Project Flow
+---------------------
+
+The project has two main flows:
+
+1. Offline ingestion/indexing flow
+2. Online recruiter screening flow
+
+Offline ingestion/indexing flow:
+
+1. The user runs scripts/ingest_dataset.py.
+2. The script loads resumes from:
+   - local archive/Resume/Resume.csv when available
+   - a provided --dataset-path
+   - Kaggle through kagglehub when no local archive is found
+   - optional PDFs when --include-pdfs is used
+3. Each raw resume receives source metadata:
+   - source_file
+   - source_row_number
+   - dataset_name
+   - ingestion_run_id
+   - content_hash
+4. PySpark cleans and enriches the data.
+5. BeautifulSoup/html5lib parses messy HTML into clean text and resume sections.
+6. The Spark pipeline extracts skills, technologies, email, phone, education, years of experience, projects, certifications, company names, and role category.
+7. Duplicate or unchanged resumes are handled using hashes.
+8. Invalid, rejected, or failed records are written to ingestion_dead_letters.
+9. Candidate progress is written to ingestion_checkpoints.
+10. Accepted resumes are processed in batches using --batch-size.
+11. Each accepted resume is split into section-aware semantic chunks.
+12. Each chunk is embedded using BAAI/bge-base-en-v1.5.
+13. Candidate rows, chunks, and embeddings are stored in SQLite local mode or Postgres/pgvector mode.
+
+Online recruiter screening flow:
+
+1. The user opens the Streamlit app in frontend/app.py.
+2. The recruiter enters a job description and filters such as minimum experience, role category, education, candidate limit, fast mode, and prompt-specificity checking.
+3. Streamlit sends the request to the FastAPI backend.
+4. FastAPI first checks job description quality and expanded bias risks.
+5. If the job description is vague, the API returns clarifying questions.
+6. If the job description contains protected-attribute, exclusionary-language, or proxy-bias risks, the API blocks ranking and returns a warning.
+7. If the prompt passes checks, the backend saves the job query.
+8. The retrieval layer embeds the job description.
+9. The system retrieves candidates using hybrid retrieval:
+   - vector similarity over resume chunks
+   - BM25 keyword matching
+   - metadata filters
+   - optional conservative recruiter-feedback boost
+10. In fast mode, the API returns retrieval-only rankings.
+11. In full mode, retrieved candidates are reranked with the cross-encoder reranker.
+12. The top reranked candidates go through the LangGraph agent workflow.
+13. Agents evaluate skill match, experience, technical signals, resume tone, and culture-fit signals.
+14. Final scoring combines retrieval, reranking, skill, experience, technical, culture, and emotion scores.
+15. Streamlit displays ranked candidates, explanations, strengths, missing skills, transferable skills, and score charts.
+
+Recruiter feedback flow:
+
+1. The recruiter rates a candidate from 1 to 5.
+2. The recruiter can mark whether the candidate was selected for interview.
+3. Streamlit sends this to POST /feedback.
+4. The backend stores it in recruiter_feedback.
+5. In SQLite mode, future retrieval uses this feedback as a small confidence-weighted adjustment.
+
+Analytics flow:
+
+1. The recruiter opens the Analytics tab.
+2. Streamlit calls GET /analytics.
+3. The backend summarizes candidates, feedback, job queries, top skills, selected-candidate skills, role distribution, and experience buckets.
+4. Streamlit renders metrics and Plotly charts.
+
+Collaboration and interview handoff flow:
+
+1. From a candidate result, the recruiter can create an interview handoff.
+2. Streamlit calls POST /handoff_interview.
+3. The backend creates an interview_handoffs record.
+4. The backend also creates an A2A message to the scheduling_agent.
+5. The recruiter can also manually send an A2A message to the hiring_manager_agent.
+6. Messages are stored in a2a_messages.
+7. The Collaboration tab calls GET /a2a/messages and displays messages by thread.
+
+Service/runtime flow:
+
+1. FastAPI exposes the backend API through backend/main.py and backend/api/routes.py.
+2. Streamlit acts as the recruiter-facing dashboard.
+3. .env controls database mode, model names, API keys, tracing, and local paths.
+4. backend/core/config.py loads the project-root .env file so commands work from both the root folder and scripts folder.
+5. SQLite is the default local demo storage mode; Postgres/pgvector remains available for production-style vector storage.
+
+High-level flow diagram:
+
+Raw resumes
+-> ingestion script
+-> PySpark cleaning
+-> HTML parsing
+-> metadata extraction
+-> section-aware chunking
+-> BGE embeddings
+-> SQLite/Postgres storage
+-> recruiter job prompt
+-> prompt quality and bias checks
+-> hybrid retrieval
+-> cross-encoder reranking
+-> LangGraph agent evaluation
+-> final ranked candidates
+-> feedback, analytics, handoff, and collaboration messages
+
+
+3. Ingestion Method
+-------------------
+
+Current files:
+- scripts/ingest_dataset.py
+- backend/data/spark_pipeline.py
+- backend/data/html_parser.py
+- backend/rag/sqlite_store.py
+- backend/rag/vector_store.py
+- backend/core/config.py
+
+The ingestion script accepts either a dataset path or automatically uses the project-level archive folder when present. The code is now root-aware, so it can be run from the project root or from inside the scripts folder. If no local archive is available, it can download the Kaggle dataset using kagglehub.
+
+The loader searches for CSV files and prefers Resume.csv when available. It detects the resume content column by checking common names such as resume_html, resume, content, resume_str, resume_text, or text. This makes ingestion more flexible across slightly different dataset formats.
+
+Candidate IDs are created from an existing id or candidate_id column when available. If no ID exists, the system creates a stable hash from the resume text and category. The script also creates a content_hash for every row. This hash is used for incremental ingestion, so unchanged resumes can be skipped unless --force is used.
+
+Ingestion output:
+- cleaned candidate records
+- sectioned resume content
+- extracted metadata
+- source metadata
+- ingestion run and checkpoint rows
+- dead-letter rows for rejected or failed records
+- semantic chunks
+- embedding vectors
+- stored rows in the database
+
+Latest ingestion command examples:
+
+From the project root:
+
+python scripts/ingest_dataset.py --limit 500 --batch-size 100
+
+From inside the scripts folder:
+
+python ingest_dataset.py --limit 500 --batch-size 100
+
+Optional PDF ingestion:
+
+python scripts/ingest_dataset.py --dataset-path archive --include-pdfs --batch-size 50
+
+Useful ingestion flags:
+- --batch-size: controls how many candidates are chunked, embedded, and upserted at a time.
+- --force: reprocesses records even if the content_hash already exists.
+- --include-pdfs: includes PDFs found under the dataset path.
+- --dataset-name: stores a human-readable dataset name on ingested candidate rows.
+- --write-parquet: writes processed Spark output to data/processed/resumes.parquet.
+
+Implemented ingestion improvements:
+
+1. Batch embedding instead of embedding every collected chunk at once.
+   The ingestion script now processes candidates in configurable batches using --batch-size. This avoids embedding every accepted chunk in one large in-memory operation.
+
+2. Add checkpointing.
+   The database now includes ingestion_runs and ingestion_checkpoints tables. Each candidate is marked as indexed, skipped, rejected, or failed.
+
+3. Add richer source tracking.
+   Candidate rows now store source_file, source_row_number, dataset_name, ingestion_run_id, and content_hash. This helps debugging and auditing.
+
+4. Improve PDF ingestion.
+   The ingestion script now has an optional --include-pdfs flag. It uses PyMuPDF when available and reports that dependency clearly when it is missing.
+
+5. Add incremental ingestion.
+   The script now compares content_hash values and skips unchanged resumes unless --force is passed.
+
+6. Validate schema before expensive embedding.
+   The script validates the processed schema and also performs row-level checks before embedding. Empty, too-short, rejected, or badly parsed rows are not embedded.
+
+7. Add dead-letter storage.
+   The database now includes ingestion_dead_letters. Rejected and failed resumes are stored with reasons and small diagnostic payloads.
+
+8. Parallelize safely.
+   Spark still handles distributed cleaning. Embedding is now batched, which is safer for local memory. A future step would be a dedicated embedding worker pool or model-serving endpoint.
+
+Latest configuration fix:
+
+The settings loader now reads the project root .env file instead of depending on the current working directory. This prevents accidental fallback to the default Postgres settings when the ingestion script is run from inside the scripts folder. SQLite paths are also resolved from the project root so data/local/hiring_intelligence.sqlite3 is used consistently.
+
+
+4. HTML Parsing and Cleaning
+----------------------------
+
+Current file:
+- backend/data/html_parser.py
+
+The parser uses BeautifulSoup with html5lib first, then falls back to lxml and html.parser if needed. This is important because resume datasets often contain malformed HTML. html5lib is slower than basic parsers, but it is more forgiving and usually reconstructs broken HTML more reliably.
+
+The parser removes script, style, and noscript content. It then extracts text from tags like h1, h2, p, li, td, div, and span. Each block is normalized by collapsing whitespace and removing noisy boundary characters.
+
+The parser also tries to detect resume sections using heading aliases. For example:
+- summary: summary, profile, objective, about
+- skills: skills, technical skills, competencies, technologies
+- experience: experience, work experience, employment, professional experience
+- education: education, academic, academics
+- projects: projects, project experience
+- certifications: certifications, certificates, licenses
+
+Why this helps:
+- The system does not treat a resume as one flat blob.
+- Later chunking can preserve resume structure.
+- Retrieval can show evidence from specific sections.
+- Skills and education extraction become more reliable.
+
+Compared with simpler approaches:
+
+Plain regex stripping of HTML is faster but loses section structure and often leaves broken text.
+
+BeautifulSoup with html.parser is simple but less robust for malformed HTML.
+
+html5lib is slower but better for messy resume HTML, which is why it is a good fit here.
+
+
+5. PySpark Preprocessing and Feature Engineering
+-----------------------------------------------
+
+Current file:
+- backend/data/spark_pipeline.py
+
+The Spark pipeline performs:
+
+1. HTML parsing through a Spark UDF.
+2. Lowercasing and normalization.
+3. Regex cleanup of unusual symbols.
+4. Skill extraction using a synonym dictionary.
+5. Email and phone extraction.
+6. Experience estimation from explicit "years of experience" text or year ranges.
+7. Role category inference.
+8. Education, certification, project, and company extraction.
+9. Tokenization and stopword removal.
+10. Duplicate removal using SHA-256 hash of normalized text.
+11. Quality flag generation.
+12. Rejection flag for resumes with too many quality problems.
+13. Preservation of source_file, source_row_number, dataset_name, content_hash, and ingestion_run_id through the cleaning pipeline.
+
+Why PySpark is used:
+- It can scale to larger resume datasets.
+- It supports DataFrame transformations.
+- It gives a cleaner path from local demo to larger batch processing.
+
+Compared with pandas:
+- pandas is easier for small files but less scalable.
+- Spark is heavier to start, but better for large resume collections and distributed processing.
+
+Compared with doing everything in plain Python loops:
+- Python loops are simpler but slower and harder to scale.
+- Spark transformations are more structured and easier to extend for batch data processing.
+
+
+6. Tokenization Optimization Strategy
+-------------------------------------
+
+Current file:
+- backend/data/spark_pipeline.py
+
+The current tokenization strategy is:
+
+1. Convert clean text to lowercase.
+2. Remove noisy characters while preserving useful technical symbols such as +, #, and ..
+3. Collapse repeated whitespace.
+4. Use Spark RegexTokenizer with pattern \W+.
+5. Remove common stopwords with Spark StopWordsRemover.
+
+Why this helps:
+- Lowercasing reduces duplicate tokens such as Python and python.
+- Regex normalization removes punctuation noise.
+- Stopword removal reduces tokens that do not help matching, such as "the", "and", "of".
+- Keeping technical symbols before normalization helps preserve terms like C++, C#, Node.js, and React.js during skill extraction.
+
+Important note:
+The filtered_tokens column is currently created but not heavily used in the final retrieval. It is useful as a preprocessing artifact and can be used later for analytics, improved BM25, custom skill extraction, or model fine-tuning.
+
+Compared with other tokenization methods:
+
+Whitespace splitting:
+- Very fast.
+- Poor handling of punctuation and noisy HTML text.
+- Current BM25 retrieval still uses simple lower().split() in parts of the code, which is acceptable for demo use but can be improved.
+
+Regex tokenization:
+- Better than whitespace splitting.
+- Good balance of speed and quality for resumes.
+- Used in Spark preprocessing.
+
+Subword tokenization:
+- Used internally by transformer embedding and reranking models.
+- Better for rare words and technical terms.
+- More expensive and model-specific.
+
+Lemmatization/stemming:
+- Can reduce words like "developed", "developing", and "developer" to related forms.
+- May damage technical terms, product names, and certifications.
+- Not currently used, which is reasonable for resumes where exact technology names matter.
+
+Recommended tokenization improvements:
+
+1. Use the same normalized token stream for BM25 instead of raw lower().split().
+2. Add a custom technical tokenizer that preserves C++, C#, .NET, Node.js, React.js, and cloud certifications.
+3. Add phrase detection for multi-word skills such as machine learning, data engineering, project management, and cloud architecture.
+4. Add synonym expansion before BM25 so "ML" can match "machine learning" and "JS" can match "JavaScript".
+5. Store filtered_tokens in the database for faster keyword search and analytics.
+
+
+7. Chunking Strategy
+--------------------
+
+Current file:
+- backend/rag/chunking.py
+
+The system uses section-aware semantic chunking. It processes sections in this order:
+
+1. summary
+2. skills
+3. experience
+4. projects
+5. education
+6. certifications
+
+Each section is split using LangChain RecursiveCharacterTextSplitter with:
+- chunk_size = 900 characters
+- chunk_overlap = 120 characters
+- separators = double newline, newline, sentence boundary, space, then character fallback
+
+Why this strategy helps:
+- Resume sections carry meaning. A "skills" chunk and an "experience" chunk should not be mixed unnecessarily.
+- Recursive splitting tries to preserve natural boundaries before falling back to smaller boundaries.
+- Overlap keeps context from being lost at chunk boundaries.
+- 900 characters is large enough to contain meaningful evidence but small enough for embedding search and reranking.
+
+Compared with other chunking strategies:
+
+Fixed-size character chunking:
+- Simple and fast.
+- Can cut through sentences and mix unrelated sections.
+- Worse for resumes because section boundaries matter.
+
+Sentence-only chunking:
+- More natural text boundaries.
+- Can create chunks that are too small or uneven.
+- A single sentence may not contain enough context for matching a candidate to a job.
+
+Paragraph chunking:
+- Good when resumes are well formatted.
+- Unreliable when resumes have messy HTML or bullet-heavy formatting.
+
+Token-based chunking:
+- More aligned with model limits.
+- Requires tokenizer-specific logic.
+- More accurate for controlling model input size, but adds complexity.
+
+Section-aware recursive chunking:
+- Best fit for this project because it balances structure, context, and robustness.
+- It also allows the system to attach section metadata to each chunk.
+
+Potential chunking improvements:
+
+1. Use token-aware chunk sizes instead of character sizes.
+2. Use different chunk sizes by section. Skills may need smaller chunks; experience may benefit from larger chunks.
+3. Prioritize experience and project chunks during reranking.
+4. Add chunk quality scores so empty or noisy chunks are ignored.
+5. Deduplicate near-identical chunks across resumes.
+6. Add candidate-level summaries as extra chunks for broad matching.
+
+
+8. Vectorization and Embedding Method
+-------------------------------------
+
+Current file:
+- backend/rag/embeddings.py
+
+The system uses SentenceTransformer with the configured model:
+- BAAI/bge-base-en-v1.5
+
+The code calls:
+- SentenceTransformer(...).encode(texts, normalize_embeddings=True)
+
+This produces dense vector embeddings for each resume chunk and job query. Normalized embeddings make cosine similarity easier and more stable because all vectors are scaled to unit length.
+
+Why BAAI/bge-base-en-v1.5 helps:
+- It is a strong general-purpose embedding model.
+- It maps semantically similar text close together, even when the exact words differ.
+- It helps match "built REST APIs using FastAPI" with a job asking for "backend API development".
+- It helps match "PySpark ETL pipelines" with "large-scale data processing".
+- It supports retrieval beyond exact keyword overlap.
+
+How vectorization helps this project:
+- Resumes and job descriptions often use different wording for the same capability.
+- Dense embeddings capture semantic similarity.
+- Candidate search becomes more flexible than keyword-only matching.
+- The model allows each chunk to be retrieved as evidence rather than embedding an entire resume as one huge text.
+
+Compared with other vectorization methods:
+
+Bag-of-words:
+- Counts word occurrences.
+- Very simple and interpretable.
+- Cannot understand semantic similarity.
+- "software engineer" and "backend developer" may look less related than they should.
+
+TF-IDF:
+- Strong baseline for keyword-heavy search.
+- Good for exact terms and rare skills.
+- Still weak on synonyms and paraphrases.
+
+BM25:
+- Excellent keyword retrieval algorithm.
+- Strong for exact skill names and job keywords.
+- Does not understand deeper semantic similarity.
+
+Static word embeddings:
+- Older approach such as Word2Vec or GloVe.
+- Captures word-level similarity but not full sentence meaning.
+- Less effective for long resume evidence.
+
+Transformer sentence embeddings:
+- Captures sentence and paragraph meaning.
+- Better for semantic retrieval.
+- More expensive than TF-IDF or BM25.
+- This is the current approach.
+
+Why not only vector search:
+- Vector search may miss exact must-have technologies.
+- For hiring, exact terms like "Kubernetes", "FastAPI", "AWS", or "SQL" matter.
+- That is why the system combines vector search with BM25 keyword search.
+
+
+9. Storage Strategy
+-------------------
+
+Current files:
+- backend/rag/sqlite_store.py
+- backend/rag/vector_store.py
+- sql/schema.sql
+- scripts/init_db.py
+
+The project supports two storage modes:
+
+SQLite local mode:
+- Stores vectors as JSON text.
+- Computes cosine similarity in Python.
+- Easy for local demos and development.
+- No extra database server required.
+- Currently selected in .env with DB_BACKEND=sqlite, DATABASE_URL=sqlite:///data/local/hiring_intelligence.sqlite3, and SQLITE_PATH=data/local/hiring_intelligence.sqlite3.
+- Also stores ingestion_runs, ingestion_checkpoints, ingestion_dead_letters, source metadata, feedback, analytics, handoffs, and A2A messages.
+
+Postgres/pgvector mode:
+- Stores embeddings in a vector column.
+- Supports vector indexes such as ivfflat.
+- Better for production-style scalability.
+- Requires Postgres with the pgvector extension.
+- Still supported through backend/rag/vector_store.py and sql/schema.sql.
+
+Why both modes exist:
+- SQLite lowers setup friction for local testing.
+- Postgres/pgvector gives a more realistic scalable architecture.
+
+ChromaDB note:
+
+ChromaDB could be faster than the current SQLite vector path because SQLite stores embeddings as JSON and computes cosine similarity in Python. However, ChromaDB would only speed up the vector retrieval part. It would not remove the cost of Spark preprocessing, embedding generation, BM25, cross-encoder reranking, or LLM agents. If ChromaDB is added later, SQLite can still hold candidate metadata, feedback, analytics, handoffs, and A2A messages while ChromaDB handles vector search.
+
+
+10. Hybrid Retrieval Algorithm
+-----------------------------
+
+Current files:
+- backend/rag/sqlite_store.py
+- backend/rag/retrieval.py
+
+The system uses hybrid retrieval:
+
+1. Embed the job description as a query vector.
+2. Compare the query vector with stored resume chunk vectors using cosine similarity.
+3. Run BM25 keyword scoring over chunk text.
+4. Apply metadata filters such as minimum experience, education, role category, and rejection status.
+5. Group chunk-level scores by candidate.
+6. Keep the best semantic score and best keyword score per candidate.
+7. Combine scores using:
+
+   retrieval_score = 0.7 * semantic_score + 0.3 * keyword_score
+
+In SQLite mode, recruiter feedback can also apply a small conservative boost:
+- positive rating boost is capped
+- interview selection adds a small boost
+- boost confidence increases only when more feedback exists
+
+Why hybrid retrieval helps:
+- Semantic search catches meaning and paraphrases.
+- BM25 catches exact technologies, certifications, and keywords.
+- Metadata filters prevent irrelevant candidates from entering the candidate pool.
+
+Compared with vector-only retrieval:
+- Better at exact must-have skills.
+- Less likely to miss candidates with exact job keywords.
+
+Compared with keyword-only retrieval:
+- Better at semantic matches.
+- Less brittle when resumes use different wording from the job description.
+
+Compared with SQL filters only:
+- Much richer ranking signal.
+- Filters are useful but cannot rank textual fit by themselves.
+
+
+11. Reranking Algorithm
+-----------------------
+
+Current file:
+- backend/rag/reranker.py
+
+After hybrid retrieval produces an initial candidate list, the system reranks candidates using a cross-encoder:
+
+- Default model: cross-encoder/ms-marco-MiniLM-L-6-v2
+- Configurable via FINE_TUNED_RERANKER_MODEL or RERANKER_MODEL
+
+How it works:
+
+1. For each candidate, the system takes the top evidence chunks.
+2. It joins up to the first 4 chunk texts into one evidence block.
+3. It creates a pair:
+
+   (job_description, candidate_evidence)
+
+4. The cross-encoder reads both texts together.
+5. It predicts a relevance score for each pair.
+6. Candidates are sorted by rerank_score.
+7. The top N candidates are returned.
+
+Why cross-encoder reranking is stronger than embedding similarity:
+- Embedding retrieval encodes the job and resume chunks separately, then compares vectors.
+- Cross-encoder reranking reads the job and candidate evidence together in one model pass.
+- This lets it compare requirements and evidence more directly.
+- It can better judge whether a candidate actually matches the job description.
+
+Example:
+
+Embedding retrieval may know that "Python", "Spark", and "pipeline" are semantically close to a data engineering job.
+
+The cross-encoder can more directly evaluate whether the candidate evidence says they built production Spark pipelines, only studied Spark, or merely listed Spark once.
+
+Compared with other reranking methods:
+
+No reranking:
+- Fastest.
+- Lower quality because initial retrieval may include noisy candidates.
+
+BM25 reranking:
+- Good for exact keyword overlap.
+- Weak on semantic fit and requirement matching.
+
+LLM reranking:
+- Flexible and explainable.
+- More expensive and slower.
+- Can be inconsistent if not tightly controlled.
+
+Cross-encoder reranking:
+- Strong balance of quality and speed.
+- More expensive than vector search but cheaper than evaluating every candidate with an LLM.
+- Good as a second-stage ranking step.
+
+Current limitation:
+- The reranker only uses the first 4 chunks from each candidate. If the best evidence appears later, it may be missed.
+
+Reranking improvements:
+
+1. Select top chunks by retrieval score before joining evidence.
+2. Use section priority so experience and projects are weighted more than generic summary text.
+3. Limit candidate evidence by token count rather than number of chunks.
+4. Fine-tune the reranker on job-resume relevance labels.
+5. Add hard checks for must-have skills before reranking.
+6. Use reciprocal rank fusion to combine semantic, keyword, and reranker rankings more robustly.
+
+
+12. Agent-Based Evaluation and Final Scoring
+--------------------------------------------
+
+Current file:
+- backend/agents/workflow.py
+
+The full ranking mode uses a LangGraph workflow with several agents:
+
+1. resume_parsing_agent
+   Builds a compact candidate profile from retrieved chunks.
+
+2. skill_matching_agent
+   Uses the LLM to compare job requirements with candidate skills and evidence.
+
+3. experience_evaluation_agent
+   Estimates experience fit from years of experience.
+
+4. technical_evaluation_agent
+   Looks for technical signals such as cloud, frameworks, architecture, and complex projects.
+
+5. resume_emotion_agent
+   Evaluates tone, confidence, collaboration, ownership, clarity, and impact orientation.
+
+6. culture_fit_agent
+   Uses the LLM to evaluate communication and soft-skill signals from job-relevant evidence.
+
+7. final_scoring_agent
+   Combines all scores into the final candidate score.
+
+The final score currently uses:
+
+- 15 percent retrieval score
+- 10 percent rerank score
+- 25 percent skill match
+- 18 percent experience
+- 18 percent technical evaluation
+- 9 percent culture fit
+- 5 percent resume tone/confidence
+
+Why this helps:
+- Retrieval and reranking find promising candidates.
+- Agents add explainability and structured reasoning.
+- The final output includes strengths, missing skills, transferable skills, explanations, and agent details.
+
+Fast mode:
+- Skips reranking and LLM agents.
+- Returns retrieval-only results.
+- Useful for demos and faster local iteration.
+
+
+13. External Steps Added Around the Core Program
+-----------------------------------------------
+
+The project includes several additional workflow and safety layers beyond simple resume ranking:
+
+1. Job description quality checks
+   File: backend/core/job_quality.py
+   The system checks whether a job prompt is specific enough. If it is too vague, it returns clarifying questions before running expensive ranking.
+
+2. Bias guardrails
+   File: backend/evaluation/bias_guardrails.py
+   The system detects protected-attribute language, exclusionary phrases, and proxy-bias risks in job descriptions. The strengthened guardrails cover sexism and gender preferences, ageism, pregnancy and family-status bias, race and ethnicity, caste and tribe, religion, nationality and citizenship, visa-status wording, language and accent bias, disability and health status, genetic information, veteran status, socioeconomic proxies, appearance/body requirements, career-gap exclusion, and vague "culture fit only" wording.
+
+3. Resume emotion and tone evaluation
+   File: backend/evaluation/resume_emotion.py
+   The system detects confidence, collaboration, analytical style, growth orientation, and impact language.
+
+4. Recruiter feedback loop
+   File: backend/rag/sqlite_store.py
+   Recruiter ratings and interview selections are stored. In SQLite retrieval, feedback can lightly influence retrieval scores.
+
+5. Analytics dashboard
+   File: frontend/app.py
+   Shows candidate counts, feedback counts, job searches, skill supply, selected-candidate skill demand, role distribution, and experience buckets.
+
+6. Interview handoff
+   Files: backend/api/routes.py, backend/rag/sqlite_store.py
+   Creates interview_handoffs records and automatic scheduling-agent A2A messages.
+
+7. A2A collaboration messages
+   Files: backend/api/routes.py, frontend/app.py, backend/rag/sqlite_store.py
+   Lets recruiter, scheduling, and hiring-manager agents exchange message records.
+
+8. LangSmith tracing hooks
+   File: backend/core/langsmith.py
+   Supports observability for LLM calls when tracing is enabled.
+
+9. DeepEval hooks
+   File: backend/evaluation/deepeval_runner.py
+   Supports evaluation for answer relevancy, faithfulness, and hallucination risk.
+
+10. Local and production-style storage modes
+   SQLite is used for easy local development. Postgres/pgvector is supported for a more production-like setup.
+
+
+14. Why the Current Design Is Useful
+------------------------------------
+
+The system is not only doing keyword search. It combines:
+
+- structured ingestion
+- semantic resume chunking
+- dense vector embeddings
+- BM25 keyword retrieval
+- metadata filters
+- cross-encoder reranking
+- LLM-based explainability
+- feedback learning
+- analytics
+- collaboration workflow
+- guardrails
+
+This makes the pipeline more realistic for a hiring intelligence system because recruiter decisions depend on both exact requirements and broader candidate evidence.
+
+
+15. Main Future Improvements
+----------------------------
+
+Highest-impact improvements:
+
+1. Store normalized tokens for better BM25 and faster keyword search.
+2. Use token-aware chunking instead of character-aware chunking.
+3. Prioritize experience and project chunks during reranking.
+4. Fine-tune the embedding model or reranker on job-resume relevance data.
+5. Add hard requirement extraction from job descriptions.
+6. Use structured skill ontologies instead of a small synonym dictionary.
+7. Add evaluation datasets with known job-candidate matches.
+8. Add monitoring dashboards for low-quality resumes, embedding failures, skipped records, rejected records, and retrieval drift.
+9. Add a dedicated embedding worker pool or model-serving endpoint for larger ingestion jobs.
+10. Consider ChromaDB or pgvector indexing for faster vector retrieval when the local SQLite vector path becomes the bottleneck.
+
+
+16. Short Explanation for Presentation
+--------------------------------------
+
+Our platform uses a multi-stage hiring intelligence pipeline. First, resumes are ingested from CSV or optional PDF sources, tracked with source metadata, validated, checkpointed, and processed in embedding batches. Messy resume content is parsed, cleaned with PySpark, enriched with skills and metadata, and split into section-aware chunks. Each chunk is embedded using BAAI/bge-base-en-v1.5 so the system can perform semantic search over candidate evidence. We combine this vector search with BM25 keyword retrieval because hiring requires both semantic understanding and exact technology matching. The initial results are reranked using a cross-encoder, which reads the job description and candidate evidence together for stronger relevance scoring. Finally, LangGraph agents evaluate skill match, experience, technical depth, communication tone, and culture-fit signals to produce explainable final rankings. Additional guardrails, feedback loops, analytics, interview handoffs, A2A messages, and ingestion audit tables make the system closer to a real recruiter workflow.

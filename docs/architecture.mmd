@@ -1,0 +1,17 @@
+flowchart LR
+    K[Kaggle HTML Resume Dataset] --> S[PySpark Cleaning Pipeline]
+    S --> H[BeautifulSoup/html5lib/lxml Parser]
+    H --> F[Feature Extraction UDFs]
+    F --> Q[Quality Validation and Dedup]
+    Q --> C[Semantic Resume Chunking]
+    C --> E[BAAI/bge-base-en-v1.5 Embeddings]
+    E --> P[(PGlite/Postgres + pgvector)]
+    JD[Recruiter Job Description] --> R[Hybrid Retrieval]
+    P --> R
+    R --> X[Cross-Encoder Reranker]
+    X --> G[LangGraph Multi-Agent Evaluation]
+    G --> O[Explainable Candidate Ranking]
+    O --> API[FastAPI]
+    API --> UI[Streamlit Recruiter Dashboard]
+    API --> LS[LangSmith Tracing]
+    O --> D[DeepEval Quality Checks]
