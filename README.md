@@ -153,3 +153,4 @@ flowchart LR
 ## Storage Notes
 
 SQLite mode stores metadata, chunks, feedback, and embeddings locally in `data/local/hiring_intelligence.sqlite3`, with cosine similarity computed in Python. It is ideal for demos and local development. Postgres/PGlite with pgvector remains the scalable production-style option.
+# resume-selector
